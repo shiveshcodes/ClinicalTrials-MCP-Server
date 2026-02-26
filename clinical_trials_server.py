@@ -1,364 +1,558 @@
 #!/usr/bin/env python3
-from mcp.server.fastmcp import FastMCP, Context
-from pytrials.client import ClinicalTrials
-import pandas as pd
+"""ClinicalTrials.gov MCP Server — built on the v2 REST API (no pytrials dependency)."""
+
+from mcp.server.fastmcp import FastMCP
+import httpx
+import json
 import os
+import csv
+from datetime import datetime
 
-# Set output character limit threshold
-MAX_OUTPUT_CHARS = 5000
+BASE_URL = "https://clinicaltrials.gov/api/v2"
+MAX_OUTPUT_CHARS = 8000
+CSV_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+os.makedirs(CSV_DIR, exist_ok=True)
 
-# Create an MCP server
 mcp = FastMCP("ClinicalTrials-MCP-Server")
 
-# Initialize the ClinicalTrials client
-ct = ClinicalTrials()
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 
-# Helper functions
-def load_csv_file(filename):
-    """Load data from a CSV file"""
-    if os.path.exists(filename):
-        return pd.read_csv(filename)
-    return None
+def _api_get(endpoint: str, params: dict | None = None) -> dict:
+    """Make a GET request to the ClinicalTrials.gov v2 API."""
+    with httpx.Client(timeout=30) as client:
+        resp = client.get(f"{BASE_URL}{endpoint}", params=params)
+        resp.raise_for_status()
+        return resp.json()
 
-def format_limited_output(df, max_rows=None, max_chars=MAX_OUTPUT_CHARS):
-    """Format DataFrame output with character limit and metadata"""
-    if df is None or df.empty:
-        return "No data available"
-    
-    total_rows = len(df)
-    
-    # If maximum rows are specified, limit the output rows
-    if max_rows and max_rows < total_rows:
-        display_df = df.head(max_rows)
-        rows_shown = max_rows
-    else:
-        display_df = df
-        rows_shown = total_rows
-    
-    # Convert to string
-    output = display_df.to_string()
-    
-    # If exceeding character limit, truncate
-    if len(output) > max_chars:
-        output = output[:max_chars] + "\n...[Output truncated]"
-    
-    # Add metadata
-    metadata = f"\n\nData summary: Total {total_rows} records, showing {rows_shown} records."
-    
-    return output + metadata
 
-def load_corona_fields():
-    """Load the corona fields data from CSV"""
-    return load_csv_file("corona_fields.csv")
+def _flatten_study(study: dict) -> dict:
+    """Flatten a nested study JSON into a single-level dict for display/CSV."""
+    proto = study.get("protocolSection", {})
+    ident = proto.get("identificationModule", {})
+    status = proto.get("statusModule", {})
+    sponsor = proto.get("sponsorCollaboratorsModule", {})
+    design = proto.get("designModule", {})
+    arms = proto.get("armsInterventionsModule", {})
+    conditions = proto.get("conditionsModule", {})
+    description = proto.get("descriptionModule", {})
+    eligibility = proto.get("eligibilityModule", {})
+    contacts = proto.get("contactsLocationsModule", {})
+    outcomes = proto.get("outcomesModule", {})
+    dates = status.get("startDateStruct", {})
+    completion = status.get("completionDateStruct", {})
+    primary_completion = status.get("primaryCompletionDateStruct", {})
+    derived = study.get("derivedSection", {})
 
-def load_full_studies():
-    """Load the full studies data from CSV"""
-    return load_csv_file("full_studies.csv")
+    lead = sponsor.get("leadSponsor", {})
+    collabs = sponsor.get("collaborators", [])
+    interventions = arms.get("interventions", [])
+    intervention_names = [i.get("name", "") for i in interventions]
+    intervention_types = [i.get("type", "") for i in interventions]
 
-def list_available_csv_files():
-    """List all available CSV files in the current directory"""
-    return [f for f in os.listdir('.') if f.endswith('.csv')]
+    condition_list = conditions.get("conditions", [])
+    keyword_list = conditions.get("keywords", [])
 
-# Resources
-@mcp.resource("clinicaltrials://corona_fields")
-def get_corona_fields() -> str:
-    """Get the corona fields data as a resource"""
-    df = load_corona_fields()
-    if df is not None:
-        return format_limited_output(df)
-    return "Corona fields data not available"
+    phases = design.get("phases", [])
+    enrollment_info = design.get("enrollmentInfo", {})
 
-@mcp.resource("clinicaltrials://full_studies")
-def get_full_studies_resource() -> str:
-    """Get the full studies data as a resource"""
-    df = load_full_studies()
-    if df is not None:
-        return format_limited_output(df)
-    return "Full studies data not available"
+    locations = contacts.get("locations", [])
+    location_strs = []
+    for loc in locations[:5]:
+        parts = [loc.get("facility", ""), loc.get("city", ""), loc.get("state", ""), loc.get("country", "")]
+        location_strs.append(", ".join(p for p in parts if p))
 
-@mcp.resource("clinicaltrials://csv/{filename}")
-def get_csv_file(filename: str) -> str:
-    """Get data from a specific CSV file"""
-    # Ensure the filename ends with .csv
-    if not filename.endswith('.csv'):
-        filename += '.csv'
-    
-    df = load_csv_file(filename)
-    if df is not None:
-        return format_limited_output(df)
-    return f"CSV file {filename} not available"
+    primary_outcomes = outcomes.get("primaryOutcomes", [])
+    secondary_outcomes = outcomes.get("secondaryOutcomes", [])
 
-@mcp.resource("clinicaltrials://available_files")
-def get_available_files() -> str:
-    """Get a list of all available CSV files"""
-    files = list_available_csv_files()
-    if files:
-        return "\n".join(files)
-    return "No CSV files available"
-
-@mcp.resource("clinicaltrials://study/{nct_id}")
-def get_study_by_id(nct_id: str) -> str:
-    """Get a specific study by NCT ID"""
-    df = load_full_studies()
-    if df is not None and "NCT Number" in df.columns:
-        study = df[df["NCT Number"] == nct_id]
-        if not study.empty:
-            return format_limited_output(study)
-    
-    # If not found in local data, try to fetch from API
-    try:
-        study = ct.get_study_fields(
-            search_expr=f"NCT Number={nct_id}",
-            fields=["NCT Number", "Conditions", "Study Title", "Brief Summary", "Detailed Description"],
-            max_studies=1
-        )
-        if len(study) > 1:  # Header + data
-            return pd.DataFrame.from_records(study[1:], columns=study[0]).to_string()
-    except Exception as e:
-        return f"Error fetching study: {str(e)}"
-    
-    return f"Study with NCT ID {nct_id} not found"
-
-@mcp.resource("clinicaltrials://condition/{condition}")
-def get_studies_by_condition(condition: str) -> str:
-    """Get studies related to a specific condition"""
-    df = load_corona_fields()
-    if df is not None and "Conditions" in df.columns:
-        studies = df[df["Conditions"].str.contains(condition, case=False, na=False)]
-        if not studies.empty:
-            return format_limited_output(studies)
-    
-    return f"No studies found for condition: {condition}"
-
-# Tools
-@mcp.tool()
-def search_clinical_trials_and_save_studies_to_csv(search_expr: str, max_studies: int = 10, save_csv: bool = True, filename: str = "corona_fields.csv", fields: list = None) -> str:
-    """
-    Search for clinical trials using a search expression and save the results to a CSV file
-    
-    Args:
-        search_expr: Search expression (e.g., "Coronavirus+COVID")
-        max_studies: Maximum number of studies to return (default: 10)
-        save_csv: Whether to save the results as a CSV file (default: False)
-        filename: Name of the CSV file to save (default: search_results.csv)
-        fields: List of fields to include (default: NCT Number, Conditions, Study Title, Brief Summary)
-    
-    Returns:
-        String representation of the search results
-    """
-    try:
-        # Default fields if none provided
-        if fields is None:
-            fields = ["NCT Number", "Conditions", "Study Title", "Brief Summary"]
-        
-        # Get study fields
-        fmt = "csv" if save_csv else None
-        results = ct.get_study_fields(
-            search_expr=search_expr,
-            fields=fields,
-            max_studies=max_studies,
-            fmt=fmt
-        )
-        
-        if len(results) > 1:  # Header + data
-            df = pd.DataFrame.from_records(results[1:], columns=results[0])
-            
-            # Save to CSV if requested
-            if save_csv:
-                csv_filename = filename or f"search_results_{search_expr.replace('+', '_')}.csv"
-                df.to_csv(csv_filename, index=False)
-                storage_info = f"Complete results have been saved to file {csv_filename}"
-                return f"Results saved to {csv_filename}\n\n{format_limited_output(df)}\n{storage_info}"
-            
-            return format_limited_output(df)
-        return "No results found"
-    except Exception as e:
-        return f"Error searching clinical trials: {str(e)}"
-
-@mcp.tool()
-def get_full_study_details(nct_id: str) -> str:
-    """
-    Get detailed information about a specific clinical trial
-    
-    Args:
-        nct_id: The NCT ID of the clinical trial
-    
-    Returns:
-        String representation of the study details
-    """
-    try:
-        study = ct.get_full_studies(search_expr=f"NCT Number={nct_id}", max_studies=1)
-        if len(study) > 1:  # Header + data
-            df = pd.DataFrame.from_records(study[1:], columns=study[0])
-            return format_limited_output(df)
-        return f"Study with NCT ID {nct_id} not found"
-    except Exception as e:
-        return f"Error fetching study details: {str(e)}"
-
-@mcp.tool()
-def get_studies_by_keyword(keyword: str, max_studies: int = 20, save_csv: bool = True, filename: str = None) -> str:
-    """
-    Get studies related to a specific keyword
-    
-    Args:
-        keyword: Keyword to search for
-        max_studies: Maximum number of studies to return (default: 20)
-        save_csv: Whether to save the results as a CSV file (default: False)
-        filename: Name of the CSV file to save (default: keyword_results.csv)
-    
-    Returns:
-        String representation of the studies
-    """
-    try:
-        fields = ["NCT Number", "Conditions", "Study Title", "Brief Summary"]
-        results = ct.get_study_fields(
-            search_expr=keyword,
-            fields=fields,
-            max_studies=max_studies
-        )
-        
-        if len(results) > 1:  # Header + data
-            df = pd.DataFrame.from_records(results[1:], columns=results[0])
-            
-            # Save to CSV if requested
-            if save_csv:
-                csv_filename = filename or f"keyword_results_{keyword.replace(' ', '_')}.csv"
-                df.to_csv(csv_filename, index=False)
-                storage_info = f"Complete results have been saved to file {csv_filename}"
-                return f"Results saved to {csv_filename}\n\n{format_limited_output(df)}\n{storage_info}"
-                
-            return format_limited_output(df)
-        return f"No studies found for keyword: {keyword}"
-    except Exception as e:
-        return f"Error searching studies by keyword: {str(e)}"
-
-@mcp.tool()
-def get_study_statistics(condition: str = None) -> str:
-    """
-    Get statistics about clinical trials
-    
-    Args:
-        condition: Optional condition to filter by
-    
-    Returns:
-        String representation of the statistics
-    """
-    df = load_corona_fields()
-    if df is None:
-        return "Corona fields data not available"
-    
-    if condition:
-        df = df[df["Conditions"].str.contains(condition, case=False, na=False)]
-    
-    if df.empty:
-        return f"No studies found for condition: {condition}"
-    
-    stats = {
-        "Total studies": len(df),
-        "Unique conditions": len(df["Conditions"].unique()) if "Conditions" in df.columns else "N/A"
+    return {
+        "NCT ID": ident.get("nctId", ""),
+        "Title": ident.get("briefTitle", ""),
+        "Official Title": ident.get("officialTitle", ""),
+        "Status": status.get("overallStatus", ""),
+        "Start Date": dates.get("date", ""),
+        "Primary Completion": primary_completion.get("date", ""),
+        "Completion Date": completion.get("date", ""),
+        "Last Update Posted": status.get("lastUpdatePostDateStruct", {}).get("date", ""),
+        "Study First Posted": status.get("studyFirstPostDateStruct", {}).get("date", ""),
+        "Sponsor": lead.get("name", ""),
+        "Sponsor Type": lead.get("class", ""),
+        "Collaborators": "; ".join(c.get("name", "") for c in collabs),
+        "Conditions": "; ".join(condition_list),
+        "Keywords": "; ".join(keyword_list),
+        "Interventions": "; ".join(intervention_names),
+        "Intervention Types": "; ".join(intervention_types),
+        "Phases": "; ".join(phases) if phases else "N/A",
+        "Enrollment": enrollment_info.get("count", ""),
+        "Enrollment Type": enrollment_info.get("type", ""),
+        "Study Type": design.get("studyType", proto.get("designModule", {}).get("studyType", "")),
+        "Brief Summary": description.get("briefSummary", ""),
+        "Eligibility Criteria": (eligibility.get("eligibilityCriteria", "") or "")[:500],
+        "Sex": eligibility.get("sex", ""),
+        "Min Age": eligibility.get("minimumAge", ""),
+        "Max Age": eligibility.get("maximumAge", ""),
+        "Locations": "; ".join(location_strs) if location_strs else "",
+        "Primary Outcomes": "; ".join(o.get("measure", "") for o in primary_outcomes[:3]),
+        "Secondary Outcomes": "; ".join(o.get("measure", "") for o in secondary_outcomes[:3]),
     }
-    
-    return "\n".join([f"{k}: {v}" for k, v in stats.items()])
+
+
+def _format_studies(studies: list[dict], compact: bool = False) -> str:
+    """Format a list of flattened study dicts for display."""
+    if not studies:
+        return "No studies found."
+
+    lines = []
+    for i, s in enumerate(studies, 1):
+        if compact:
+            lines.append(
+                f"{i}. **{s['NCT ID']}** — {s['Title']}\n"
+                f"   Status: {s['Status']} | Sponsor: {s['Sponsor']} | Phase: {s['Phases']}\n"
+                f"   Conditions: {s['Conditions']}\n"
+                f"   Interventions: {s['Interventions']}\n"
+                f"   Posted: {s['Study First Posted']} | Updated: {s['Last Update Posted']}\n"
+            )
+        else:
+            lines.append(f"{'='*60}\nStudy {i}: {s['NCT ID']}\n{'='*60}")
+            for key, val in s.items():
+                if val:
+                    lines.append(f"  {key}: {val}")
+            lines.append("")
+
+    output = "\n".join(lines)
+    if len(output) > MAX_OUTPUT_CHARS:
+        output = output[:MAX_OUTPUT_CHARS] + "\n...[Output truncated]"
+    return output + f"\n\n--- Total: {len(studies)} studies ---"
+
+
+def _save_studies_csv(studies: list[dict], filename: str) -> str:
+    """Save flattened studies to a CSV file and return the path."""
+    if not studies:
+        return ""
+    filepath = os.path.join(CSV_DIR, filename)
+    keys = studies[0].keys()
+    with open(filepath, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=keys)
+        writer.writeheader()
+        writer.writerows(studies)
+    return filepath
+
+
+# ---------------------------------------------------------------------------
+# Tools
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def search_studies(
+    query: str,
+    sponsor: str | None = None,
+    condition: str | None = None,
+    intervention: str | None = None,
+    status: str | None = None,
+    phase: str | None = None,
+    sort: str = "LastUpdatePostDate:desc",
+    max_results: int = 10,
+    save_csv: bool = False,
+    filename: str = "search_results.csv",
+) -> str:
+    """
+    Search ClinicalTrials.gov studies with powerful filtering.
+
+    Args:
+        query: Free-text search (e.g. "lung cancer", "mRNA vaccine").
+        sponsor: Filter by lead sponsor name (e.g. "Pfizer", "NIH").
+        condition: Filter by condition/disease (e.g. "Diabetes").
+        intervention: Filter by intervention/drug name (e.g. "pembrolizumab").
+        status: Comma-separated statuses: RECRUITING, NOT_YET_RECRUITING, COMPLETED,
+                ACTIVE_NOT_RECRUITING, TERMINATED, WITHDRAWN, SUSPENDED, ENROLLING_BY_INVITATION.
+        phase: Comma-separated phases: EARLY_PHASE1, PHASE1, PHASE2, PHASE3, PHASE4, NA.
+        sort: Sort field:direction. Fields: LastUpdatePostDate, StudyFirstPostDate,
+              EnrollmentCount. Direction: asc or desc. Default: LastUpdatePostDate:desc.
+        max_results: Number of results (1-200, default 10).
+        save_csv: Save results to CSV file.
+        filename: CSV filename (saved in data/ directory).
+
+    Returns:
+        Formatted study results.
+    """
+    params = {"pageSize": min(max_results, 200)}
+
+    # Build query.cond, query.intr, query.spons, query.term
+    if query:
+        params["query.term"] = query
+    if sponsor:
+        params["query.spons"] = sponsor
+    if condition:
+        params["query.cond"] = condition
+    if intervention:
+        params["query.intr"] = intervention
+    if status:
+        params["filter.overallStatus"] = status
+    if phase:
+        params["filter.phase"] = phase
+    if sort:
+        params["sort"] = sort
+
+    try:
+        data = _api_get("/studies", params)
+    except httpx.HTTPStatusError as e:
+        return f"API error: {e.response.status_code} — {e.response.text[:500]}"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+    raw_studies = data.get("studies", [])
+    studies = [_flatten_study(s) for s in raw_studies]
+    total_count = data.get("totalCount", len(studies))
+
+    result = f"Found {total_count} total studies (showing {len(studies)}):\n\n"
+    result += _format_studies(studies, compact=True)
+
+    if save_csv and studies:
+        path = _save_studies_csv(studies, filename)
+        result += f"\n\nSaved to: {path}"
+
+    return result
 
 
 @mcp.tool()
-def get_full_studies_and_save(search_expr: str, max_studies: int = 20, filename: str = "full_studies.csv") -> str:
+def get_study(nct_id: str) -> str:
     """
-    Get full studies data and save to CSV
-    
+    Get full details for a study by its NCT ID.
+
     Args:
-        search_expr: Search expression (e.g., "Coronavirus+COVID")
-        max_studies: Maximum number of studies to return (default: 20)
-        filename: Name of the CSV file to save (default: full_studies.csv)
-    
+        nct_id: The NCT identifier (e.g. "NCT07431853").
+
     Returns:
-        Message indicating the results were saved
+        Detailed study information.
     """
     try:
-        # Get full studies
-        full_studies = ct.get_full_studies(search_expr=search_expr, max_studies=max_studies)
-        
-        if len(full_studies) > 1:  # Header + data
-            # Convert to DataFrame
-            df = pd.DataFrame.from_records(full_studies[1:], columns=full_studies[0])
-            
-            # Save to CSV
-            df.to_csv(filename, index=False)
-            
-            return f"Successfully saved {len(df)} full studies to {filename}"
-        return "No results found to save"
+        data = _api_get(f"/studies/{nct_id}")
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 404:
+            return f"Study {nct_id} not found."
+        return f"API error: {e.response.status_code} — {e.response.text[:500]}"
     except Exception as e:
-        return f"Error saving full studies to CSV: {str(e)}"
+        return f"Error: {str(e)}"
+
+    study = _flatten_study(data)
+    return _format_studies([study], compact=False)
+
 
 @mcp.tool()
-def load_csv_data(filename: str) -> str:
+def get_studies_batch(nct_ids: list[str]) -> str:
     """
-    Load and display data from a CSV file
-    
+    Get details for multiple studies by NCT IDs.
+
     Args:
-        filename: Name of the CSV file to load
-    
+        nct_ids: List of NCT identifiers (max 20).
+
     Returns:
-        String representation of the CSV data
+        Details for each study found.
     """
-    # Ensure the filename ends with .csv
-    if not filename.endswith('.csv'):
-        filename += '.csv'
-    
-    df = load_csv_file(filename)
-    if df is not None:
-        return f"Loaded data from {filename}:\n\n{format_limited_output(df)}"
-    return f"CSV file {filename} not found or could not be loaded"
+    results = []
+    for nct_id in nct_ids[:20]:
+        try:
+            data = _api_get(f"/studies/{nct_id.strip()}")
+            results.append(_flatten_study(data))
+        except Exception:
+            results.append({"NCT ID": nct_id, "Title": "NOT FOUND", "Status": ""})
+    return _format_studies(results, compact=False)
+
 
 @mcp.tool()
-def list_saved_csv_files() -> str:
+def get_study_count(
+    query: str | None = None,
+    sponsor: str | None = None,
+    condition: str | None = None,
+    intervention: str | None = None,
+    status: str | None = None,
+    phase: str | None = None,
+) -> str:
     """
-    List all available CSV files in the current directory
-    
-    Returns:
-        String representation of the available CSV files
-    """
-    files = list_available_csv_files()
-    if files:
-        return f"Available CSV files:\n\n{chr(10).join(files)}"
-    return "No CSV files available"
+    Get the total count of studies matching filters (no study data returned).
 
+    Args:
+        query: Free-text search.
+        sponsor: Filter by sponsor.
+        condition: Filter by condition.
+        intervention: Filter by intervention.
+        status: Comma-separated statuses.
+        phase: Comma-separated phases.
+
+    Returns:
+        Total count of matching studies.
+    """
+    params = {"pageSize": 0, "countTotal": "true"}
+    if query:
+        params["query.term"] = query
+    if sponsor:
+        params["query.spons"] = sponsor
+    if condition:
+        params["query.cond"] = condition
+    if intervention:
+        params["query.intr"] = intervention
+    if status:
+        params["filter.overallStatus"] = status
+    if phase:
+        params["filter.phase"] = phase
+
+    try:
+        data = _api_get("/studies", params)
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+    total = data.get("totalCount", 0)
+    filters_desc = ", ".join(f"{k}={v}" for k, v in params.items() if k not in ("pageSize", "countTotal"))
+    return f"Total studies matching [{filters_desc}]: {total}"
+
+
+@mcp.tool()
+def compare_studies(nct_ids: list[str]) -> str:
+    """
+    Side-by-side comparison of 2-5 clinical trials.
+
+    Args:
+        nct_ids: List of 2-5 NCT identifiers.
+
+    Returns:
+        Comparison table.
+    """
+    if len(nct_ids) < 2:
+        return "Please provide at least 2 NCT IDs to compare."
+
+    studies = []
+    for nct_id in nct_ids[:5]:
+        try:
+            data = _api_get(f"/studies/{nct_id.strip()}")
+            studies.append(_flatten_study(data))
+        except Exception:
+            studies.append({"NCT ID": nct_id, "Title": "NOT FOUND"})
+
+    if not studies:
+        return "Could not retrieve any of the requested studies."
+
+    compare_fields = [
+        "NCT ID", "Title", "Status", "Sponsor", "Phases",
+        "Conditions", "Interventions", "Enrollment",
+        "Start Date", "Completion Date", "Primary Outcomes",
+    ]
+
+    lines = []
+    for field in compare_fields:
+        values = [s.get(field, "N/A") for s in studies]
+        lines.append(f"**{field}**")
+        for i, v in enumerate(values, 1):
+            lines.append(f"  [{i}] {v}")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def find_latest_by_sponsor(
+    sponsor: str,
+    status: str | None = None,
+    max_results: int = 5,
+) -> str:
+    """
+    Find the most recently filed studies by a specific sponsor.
+
+    Args:
+        sponsor: Sponsor name (e.g. "Pfizer", "Moderna", "NIH").
+        status: Optional status filter.
+        max_results: Number of results (default 5).
+
+    Returns:
+        Most recently posted studies by that sponsor.
+    """
+    params = {
+        "query.spons": sponsor,
+        "sort": "StudyFirstPostDate:desc",
+        "pageSize": min(max_results, 50),
+    }
+    if status:
+        params["filter.overallStatus"] = status
+
+    try:
+        data = _api_get("/studies", params)
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+    raw_studies = data.get("studies", [])
+    studies = [_flatten_study(s) for s in raw_studies]
+    total_count = data.get("totalCount", len(studies))
+
+    result = f"Latest {len(studies)} studies by {sponsor} (of {total_count} total):\n\n"
+    result += _format_studies(studies, compact=True)
+    return result
+
+
+@mcp.tool()
+def search_by_location(
+    condition: str,
+    country: str = "United States",
+    state: str | None = None,
+    city: str | None = None,
+    status: str = "RECRUITING",
+    max_results: int = 10,
+) -> str:
+    """
+    Find recruiting studies near a location.
+
+    Args:
+        condition: Condition to search for.
+        country: Country (default: United States).
+        state: Optional US state.
+        city: Optional city.
+        status: Status filter (default: RECRUITING).
+        max_results: Number of results.
+
+    Returns:
+        Studies matching the location criteria.
+    """
+    params = {
+        "query.cond": condition,
+        "filter.overallStatus": status,
+        "filter.geo": "",
+        "sort": "LastUpdatePostDate:desc",
+        "pageSize": min(max_results, 50),
+    }
+
+    # Build location filter via query.term with AREA syntax
+    location_parts = []
+    if city:
+        location_parts.append(city)
+    if state:
+        location_parts.append(state)
+    location_parts.append(country)
+    params["query.locn"] = ", ".join(location_parts)
+    del params["filter.geo"]
+
+    try:
+        data = _api_get("/studies", params)
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+    raw_studies = data.get("studies", [])
+    studies = [_flatten_study(s) for s in raw_studies]
+
+    result = f"Found {data.get('totalCount', 0)} studies for '{condition}' near {', '.join(location_parts)}:\n\n"
+    result += _format_studies(studies, compact=True)
+    return result
+
+
+@mcp.tool()
+def save_studies_csv(
+    query: str,
+    sponsor: str | None = None,
+    condition: str | None = None,
+    max_results: int = 50,
+    filename: str = "studies_export.csv",
+) -> str:
+    """
+    Search and save results to CSV.
+
+    Args:
+        query: Search query.
+        sponsor: Sponsor filter.
+        condition: Condition filter.
+        max_results: Number of results (up to 200).
+        filename: Output filename.
+
+    Returns:
+        Confirmation with file path and count.
+    """
+    params = {
+        "pageSize": min(max_results, 200),
+        "sort": "LastUpdatePostDate:desc",
+    }
+    if query:
+        params["query.term"] = query
+    if sponsor:
+        params["query.spons"] = sponsor
+    if condition:
+        params["query.cond"] = condition
+
+    try:
+        data = _api_get("/studies", params)
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+    raw_studies = data.get("studies", [])
+    studies = [_flatten_study(s) for s in raw_studies]
+
+    if not studies:
+        return "No studies found to save."
+
+    path = _save_studies_csv(studies, filename)
+    return f"Saved {len(studies)} studies to {path}"
+
+
+@mcp.tool()
+def list_saved_files() -> str:
+    """List all saved CSV files in the data directory."""
+    files = [f for f in os.listdir(CSV_DIR) if f.endswith(".csv")]
+    if not files:
+        return "No saved CSV files."
+    lines = [f"Saved CSV files in {CSV_DIR}:"]
+    for f in sorted(files):
+        size = os.path.getsize(os.path.join(CSV_DIR, f))
+        lines.append(f"  - {f} ({size:,} bytes)")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def load_csv(filename: str) -> str:
+    """
+    Load and display a previously saved CSV file.
+
+    Args:
+        filename: Name of the CSV file.
+
+    Returns:
+        Formatted contents of the CSV.
+    """
+    if not filename.endswith(".csv"):
+        filename += ".csv"
+    filepath = os.path.join(CSV_DIR, filename)
+    if not os.path.exists(filepath):
+        return f"File not found: {filepath}"
+
+    rows = []
+    with open(filepath, "r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            rows.append(dict(row))
+
+    if not rows:
+        return "CSV file is empty."
+
+    return _format_studies(rows, compact=True)
+
+
+# ---------------------------------------------------------------------------
 # Prompts
+# ---------------------------------------------------------------------------
+
 @mcp.prompt()
 def search_trials_prompt() -> str:
     """Prompt for searching clinical trials"""
-    return """
-    I can help you search for clinical trials. Please provide:
-    
-    1. A search term or condition (e.g., "COVID-19", "Diabetes", "Cancer")
-    2. Optional: Maximum number of results to return
-    
-    I'll search the ClinicalTrials.gov database and return relevant studies.
-    """
+    return (
+        "I can search ClinicalTrials.gov for you. Tell me:\n"
+        "- A condition, drug, or keyword\n"
+        "- Optional: sponsor, phase, status filters\n"
+        "- Optional: sort preference (newest first is default)\n"
+    )
 
 @mcp.prompt()
 def analyze_trial_prompt() -> str:
-    """Prompt for analyzing a specific clinical trial"""
-    return """
-    I can help you analyze a specific clinical trial. Please provide:
-    
-    1. The NCT ID of the trial (e.g., NCT04280705)
-    
-    I'll retrieve detailed information about the trial and provide an analysis.
-    """
+    """Prompt for analyzing a specific trial"""
+    return (
+        "I can fetch full details for any clinical trial.\n"
+        "Give me the NCT ID (e.g. NCT07431853) and I'll retrieve everything.\n"
+    )
 
-@mcp.prompt()
-def csv_management_prompt() -> str:
-    """Prompt for managing CSV files"""
-    return """
-    I can help you manage your clinical trials CSV files. I can:
-    
-    1. List all available CSV files
-    2. Load and display data from a specific CSV file
-    3. Save new search results to CSV files
-    
-    What would you like to do?
-    """
 
 if __name__ == "__main__":
     mcp.run()
